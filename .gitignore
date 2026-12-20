@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.env
+*.log
+benchmark/results*.json
+DRISTHI-PRD.pdf
+phases.md

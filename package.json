@@ -1,0 +1,13 @@
+{
+  "name": "dristhi-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "build:client": "npm --prefix client run build",
+    "migrate": "npm --prefix server run migrate",
+    "dev:server": "npm --prefix server run dev",
+    "dev:client": "npm --prefix client run dev",
+    "start": "npm --prefix server run start",
+    "benchmark": "node benchmark/run-benchmark.js"
+  }
+}
