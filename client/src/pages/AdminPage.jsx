@@ -1,257 +1,357 @@
 import React, { useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import PortalNav from '../components/PortalNav.jsx';
 import {
-  ShieldCheck,
+  ShieldAlert,
+  CheckCircle2,
+  XCircle,
   AlertOctagon,
-  RefreshCw,
-  PlusCircle,
-  QrCode,
   Activity,
-  ExternalLink,
-  RotateCcw,
+  FlaskConical,
+  Building2,
+  KeyRound,
+  RefreshCw,
 } from 'lucide-react';
 
-const ROLE_KEYS = {
-  admin: 'dristhi_admin_key_2026',
-  manufacturer: 'dristhi_mfg_key_2026',
-  lab: 'dristhi_lab_key_2026',
-};
-
 export default function AdminPage() {
-  const [role, setRole] = useState('admin');
+  const [user, setUser] = useState(null);
+  const [checkingAuth, setCheckingAuth] = useState(true);
+  const [username, setUsername] = useState('admin');
+  const [password, setPassword] = useState('');
+  const [loginError, setLoginError] = useState(null);
+
+  const [applications, setApplications] = useState([]);
+  const [reports, setReports] = useState([]);
   const [manufacturers, setManufacturers] = useState([]);
   const [batches, setBatches] = useState([]);
-  const [demoUnits, setDemoUnits] = useState([]);
   const [logs, setLogs] = useState([]);
-  const [statusMsg, setStatusMsg] = useState(null);
-  const [exportedBatch, setExportedBatch] = useState(null);
+  const [feedback, setFeedback] = useState(null);
+  const [issuedCreds, setIssuedCreds] = useState(null);
+  const [recallReasons, setRecallReasons] = useState({});
 
-  const [newBatch, setNewBatch] = useState({
-    manufacturer_id: '9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d',
-    product_name: 'Organic Cold-Pressed Mustard Oil 1L',
-    locked_mrp: '320',
-    mfg_date: new Date().toISOString().slice(0, 10),
-    expiry_date: '2027-06-20',
-    verification_mode: 'MODE_1',
-    unit_quantity: '25',
-  });
-
-  const headers = {
-    'Content-Type': 'application/json',
-    'X-API-Key': ROLE_KEYS[role],
-  };
-
-  async function loadAll() {
+  async function checkSession() {
+    setCheckingAuth(true);
     try {
-      const [mfgRes, batchRes, unitRes] = await Promise.all([
-        fetch('/api/manufacturers', { headers }),
-        fetch('/api/batches', { headers }),
-        fetch('/api/demo/units'),
-      ]);
-      if (mfgRes.ok) setManufacturers((await mfgRes.json()).manufacturers || []);
-      if (batchRes.ok) setBatches((await batchRes.json()).batches || []);
-      if (unitRes.ok) setDemoUnits((await unitRes.json()).units || []);
-
-      if (role === 'admin') {
-        const logRes = await fetch('/api/logs?limit=30', { headers });
-        if (logRes.ok) setLogs((await logRes.json()).logs || []);
+      const res = await fetch('/api/auth/me', { credentials: 'include' });
+      const data = await res.json();
+      if (data.user?.role === 'admin') {
+        setUser(data.user);
+      } else {
+        setUser(null);
       }
-    } catch (err) {
-      setStatusMsg({ type: 'error', text: err.message });
+    } finally {
+      setCheckingAuth(false);
     }
   }
 
   useEffect(() => {
-    loadAll();
-  }, [role]);
+    checkSession();
+  }, []);
+
+  async function loadAll() {
+    const [appRes, repRes, mfgRes, batchRes, logRes] = await Promise.all([
+      fetch('/api/admin/applications', { credentials: 'include' }),
+      fetch('/api/lab/reports', { credentials: 'include' }),
+      fetch('/api/manufacturers', { credentials: 'include' }),
+      fetch('/api/batches', { credentials: 'include' }),
+      fetch('/api/logs?limit=50', { credentials: 'include' }),
+    ]);
+
+    if (appRes.ok) setApplications((await appRes.json()).applications || []);
+    if (repRes.ok) setReports((await repRes.json()).reports || []);
+    if (mfgRes.ok) setManufacturers((await mfgRes.json()).manufacturers || []);
+    if (batchRes.ok) setBatches((await batchRes.json()).batches || []);
+    if (logRes.ok) setLogs((await logRes.json()).logs || []);
+  }
+
+  useEffect(() => {
+    if (user) loadAll();
+  }, [user]);
+
+  async function handleLogin(e) {
+    e.preventDefault();
+    setLoginError(null);
+    const res = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ username, password }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setLoginError(data.message || 'Login failed');
+      return;
+    }
+    if (data.user.role !== 'admin') {
+      setLoginError('This account does not have Admin privileges.');
+      return;
+    }
+    setUser(data.user);
+    setPassword('');
+  }
+
+  async function handleLogout() {
+    await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' });
+    setUser(null);
+    setIssuedCreds(null);
+  }
+
+  async function approveApplication(id) {
+    setIssuedCreds(null);
+    const res = await fetch(`/api/admin/applications/${id}/approve`, {
+      method: 'POST',
+      credentials: 'include',
+    });
+    const data = await res.json();
+    if (res.ok) {
+      setIssuedCreds(data.credentials);
+      setFeedback({
+        type: 'success',
+        text: `Approved "${data.credentials.company_name}". Auto-generated encrypted Ed25519 key (${data.credentials.key_id}) and manufacturer login credentials.`,
+      });
+      loadAll();
+    } else {
+      setFeedback({ type: 'error', text: data.message });
+    }
+  }
+
+  async function rejectApplication(id) {
+    const res = await fetch(`/api/admin/applications/${id}/reject`, {
+      method: 'POST',
+      credentials: 'include',
+    });
+    if (res.ok) {
+      setFeedback({ type: 'success', text: 'Factory application rejected.' });
+      loadAll();
+    }
+  }
 
   async function toggleCompliance(mfg) {
     const nextAudit = mfg.audit_status === 'COMPLIANT' ? 'SUSPENDED' : 'COMPLIANT';
     const nextNabl = nextAudit === 'COMPLIANT' ? 'APPROVED' : 'REJECTED';
     const res = await fetch(`/api/manufacturers/${mfg.id}/compliance`, {
       method: 'PATCH',
-      headers,
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
       body: JSON.stringify({ audit_status: nextAudit, nabl_status: nextNabl }),
     });
     const data = await res.json();
-    if (!res.ok) {
-      setStatusMsg({ type: 'error', text: data.message || 'Action requires admin or lab role.' });
-    } else {
-      setStatusMsg({
+    if (res.ok) {
+      setFeedback({
         type: 'success',
-        text: `${mfg.name} → ${data.data.audit_status} / NABL: ${data.data.nabl_status}`,
+        text: `${mfg.name} → ${data.data.audit_status} (NABL: ${data.data.nabl_status})`,
       });
       loadAll();
-    }
-  }
-
-  async function handleCreateBatch(e) {
-    e.preventDefault();
-    const res = await fetch('/api/batches', {
-      method: 'POST',
-      headers: {
-        ...headers,
-        'Idempotency-Key': crypto.randomUUID(),
-      },
-      body: JSON.stringify({
-        ...newBatch,
-        locked_mrp: Number(newBatch.locked_mrp),
-        unit_quantity: Number(newBatch.unit_quantity),
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setStatusMsg({
-        type: 'error',
-        text: `${data.code || res.status}: ${data.reasons ? data.reasons.join('; ') : data.message}`,
-      });
     } else {
-      setStatusMsg({
-        type: 'success',
-        text: `Batch ${data.batch_id.slice(0, 8)}... created (${data.generated_units} units, kid: ${data.key_id}).`,
-      });
-      loadAll();
+      setFeedback({ type: 'error', text: data.message });
     }
   }
 
   async function toggleRecall(batch) {
+    const reason =
+      recallReasons[batch.id] ||
+      'Regulatory Recall: Lab assay failure or adulteration detected.';
     const res = await fetch(`/api/batches/${batch.id}/recall`, {
       method: 'PATCH',
-      headers,
-      body: JSON.stringify({
-        is_recalled: !batch.is_recalled,
-        recall_reason: 'NABL Lab Assay Failure: Synthetic adulterant detected in shelf sample lot.',
-      }),
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ is_recalled: !batch.is_recalled, recall_reason: reason }),
     });
     const data = await res.json();
-    if (!res.ok) {
-      setStatusMsg({ type: 'error', text: data.message });
-    } else {
-      setStatusMsg({
+    if (res.ok) {
+      setFeedback({
         type: 'success',
-        text: `Batch ${batch.id.slice(0, 8)}... is_recalled=${data.is_recalled} (${data.invalidated_units} units updated).`,
+        text: `Batch "${batch.product_name}" recall=${data.is_recalled} (${data.invalidated_units} units updated).`,
       });
       loadAll();
     }
   }
 
-  async function exportBatchQr(batchId) {
-    const res = await fetch(`/api/batches/${batchId}/export?limit=6&qr=true`, { headers });
-    const data = await res.json();
-    if (res.ok) setExportedBatch(data);
+  if (checkingAuth) {
+    return (
+      <div className="min-h-screen bg-slate-100">
+        <PortalNav />
+        <div className="p-12 text-center text-sm text-slate-500">Checking session...</div>
+      </div>
+    );
   }
 
-  async function simulateClone(unitId) {
-    const res = await fetch(`/api/demo/simulate-clone/${unitId}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ simulated_device_count: 10 }),
-    });
-    const data = await res.json();
-    setStatusMsg({
-      type: res.ok ? 'success' : 'error',
-      text: res.ok
-        ? `Unit ${unitId.slice(0, 8)}... → ${data.new_status} (${data.distinct_devices_logged} devices)`
-        : data.message,
-    });
-    loadAll();
-  }
-
-  async function resetUnit(unitId) {
-    await fetch(`/api/demo/reset-unit/${unitId}`, { method: 'POST' });
-    setStatusMsg({ type: 'success', text: `Unit ${unitId.slice(0, 8)}... reset to ACTIVE.` });
-    loadAll();
+  if (!user) {
+    return (
+      <div className="min-h-screen bg-slate-100">
+        <PortalNav />
+        <main className="max-w-md mx-auto px-4 py-12">
+          <form
+            onSubmit={handleLogin}
+            className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4"
+          >
+            <div className="flex items-center gap-2 text-indigo-700 font-bold">
+              <KeyRound className="w-5 h-5" />
+              <h1>Regulatory Admin Sign In</h1>
+            </div>
+            <p className="text-xs text-slate-500">
+              Review factory registrations, inspect NABL lab reports, approve/suspend manufacturers, and issue batch recalls.
+            </p>
+            {loginError && (
+              <div className="bg-rose-50 border border-rose-300 text-rose-900 text-xs rounded-xl p-3">
+                {loginError}
+              </div>
+            )}
+            <div className="space-y-1">
+              <label className="text-xs font-semibold text-slate-600">Admin ID</label>
+              <input
+                type="text"
+                required
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-xs font-semibold text-slate-600">Password</label>
+              <input
+                type="password"
+                required
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="Enter password"
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
+            <button
+              type="submit"
+              className="w-full bg-indigo-600 hover:bg-indigo-700 text-white py-2.5 rounded-xl text-sm font-semibold"
+            >
+              Sign In as Admin
+            </button>
+          </form>
+        </main>
+      </div>
+    );
   }
 
   return (
     <div className="min-h-screen bg-slate-100 text-slate-900">
-      <header className="bg-slate-900 text-white px-6 py-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <Link to="/" className="flex items-center gap-2 font-bold text-lg">
-            <ShieldCheck className="w-6 h-6 text-emerald-400" />
-            DRISTHI Control Panel
-          </Link>
-          <span className="text-xs bg-slate-800 text-slate-300 px-2.5 py-0.5 rounded-full">
-            RBAC + Compliance Gate
-          </span>
-        </div>
-        <div className="flex items-center gap-3">
-          <label className="text-xs text-slate-300">Active Role:</label>
-          <select
-            value={role}
-            onChange={(e) => setRole(e.target.value)}
-            className="bg-slate-800 text-white text-xs rounded-lg px-2.5 py-1.5 border border-slate-700"
-          >
-            <option value="admin">admin (Full Control + Logs)</option>
-            <option value="manufacturer">manufacturer (Issue Batches)</option>
-            <option value="lab">lab (Compliance & Recall)</option>
-          </select>
+      <PortalNav
+        user={user}
+        onLogout={handleLogout}
+        rightSlot={
           <button
             onClick={loadAll}
-            className="bg-slate-800 hover:bg-slate-700 p-1.5 rounded-lg border border-slate-700"
+            className="bg-slate-800 hover:bg-slate-700 p-1.5 rounded-lg border border-slate-700 text-slate-300"
             title="Refresh"
           >
-            <RefreshCw className="w-4 h-4" />
+            <RefreshCw className="w-3.5 h-3.5" />
           </button>
-        </div>
-      </header>
+        }
+      />
 
       <main className="max-w-6xl mx-auto p-6 space-y-6">
-        {statusMsg && (
+        {feedback && (
           <div
             className={`rounded-xl px-4 py-3 text-sm font-medium border ${
-              statusMsg.type === 'error'
+              feedback.type === 'error'
                 ? 'bg-rose-50 border-rose-300 text-rose-900'
                 : 'bg-emerald-50 border-emerald-300 text-emerald-900'
             }`}
           >
-            {statusMsg.text}
+            {feedback.text}
           </div>
         )}
 
-        {/* 1. Manufacturer Compliance Kill-Switch */}
+        {/* Newly Generated Manufacturer Credentials Banner */}
+        {issuedCreds && (
+          <div className="bg-indigo-50 border-2 border-indigo-400 rounded-2xl p-5 space-y-2 shadow-sm">
+            <div className="font-bold text-indigo-950 text-sm">
+              New Manufacturer Credentials Generated (Copy Now — Shown Once)
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs bg-white rounded-xl p-3 border border-indigo-200">
+              <div>
+                <span className="text-slate-500 block">Company</span>
+                <strong>{issuedCreds.company_name}</strong>
+              </div>
+              <div>
+                <span className="text-slate-500 block">Login ID</span>
+                <code className="font-bold text-indigo-700">{issuedCreds.username}</code>
+              </div>
+              <div>
+                <span className="text-slate-500 block">Password</span>
+                <code className="font-bold text-indigo-700">{issuedCreds.password}</code>
+              </div>
+              <div>
+                <span className="text-slate-500 block">Encrypted Key ID</span>
+                <code className="font-mono">{issuedCreds.key_id} (AES-256-GCM)</code>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* 1. New Factory Registration Applications */}
         <section className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-3">
-          <h2 className="font-bold text-base">1. Compliance-Gated Manufacturers</h2>
+          <h2 className="font-bold text-base flex items-center gap-2">
+            <Building2 className="w-4 h-4 text-indigo-600" />
+            1. New Factory Registration Applications
+          </h2>
           <div className="overflow-x-auto">
-            <table className="w-full text-sm text-left">
-              <thead className="text-xs uppercase text-slate-500 border-b border-slate-200">
+            <table className="w-full text-xs text-left">
+              <thead className="uppercase text-slate-500 border-b border-slate-200">
                 <tr>
-                  <th className="py-2">Manufacturer</th>
-                  <th className="py-2">Audit Status</th>
-                  <th className="py-2">NABL Status</th>
-                  <th className="py-2">Monthly Cap</th>
-                  <th className="py-2">Key ID</th>
-                  <th className="py-2 text-right">Kill Switch</th>
+                  <th className="py-2">Company</th>
+                  <th className="py-2">License</th>
+                  <th className="py-2">Requested Cap</th>
+                  <th className="py-2">Contact</th>
+                  <th className="py-2">Status</th>
+                  <th className="py-2 text-right">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {manufacturers.map((m) => (
-                  <tr key={m.id}>
-                    <td className="py-2.5 font-medium">
-                      {m.name}
-                      <div className="text-[11px] font-mono text-slate-400">{m.id}</div>
+                {applications.map((a) => (
+                  <tr key={a.id}>
+                    <td className="py-2.5 font-semibold">{a.company_name}</td>
+                    <td className="py-2.5 font-mono space-y-0.5">
+                      {Array.isArray(a.licenses) && a.licenses.length > 0 ? (
+                        a.licenses.map((l, idx) => (
+                          <div key={idx}>
+                            {l.license_type}: {l.license_number}
+                          </div>
+                        ))
+                      ) : (
+                        <div>
+                          {a.license_type}: {a.license_number}
+                        </div>
+                      )}
                     </td>
+                    <td className="py-2.5">{a.requested_cap.toLocaleString()}</td>
+                    <td className="py-2.5 text-slate-600">{a.contact_email}</td>
                     <td className="py-2.5">
                       <span
-                        className={`text-xs font-semibold px-2 py-0.5 rounded-full ${
-                          m.audit_status === 'COMPLIANT'
+                        className={`px-2 py-0.5 rounded-full font-semibold ${
+                          a.status === 'PENDING'
+                            ? 'bg-amber-100 text-amber-800'
+                            : a.status === 'APPROVED'
                             ? 'bg-emerald-100 text-emerald-800'
                             : 'bg-rose-100 text-rose-800'
                         }`}
                       >
-                        {m.audit_status}
+                        {a.status}
                       </span>
                     </td>
-                    <td className="py-2.5 text-xs font-semibold">{m.nabl_status}</td>
-                    <td className="py-2.5 font-mono text-xs">{m.monthly_unit_cap.toLocaleString()}</td>
-                    <td className="py-2.5 font-mono text-xs">{m.active_kid || '—'}</td>
-                    <td className="py-2.5 text-right">
-                      <button
-                        onClick={() => toggleCompliance(m)}
-                        className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-700 text-white"
-                      >
-                        Toggle {m.audit_status === 'COMPLIANT' ? 'SUSPEND' : 'APPROVE'}
-                      </button>
+                    <td className="py-2.5 text-right space-x-2">
+                      {a.status === 'PENDING' && (
+                        <>
+                          <button
+                            onClick={() => approveApplication(a.id)}
+                            className="bg-emerald-600 hover:bg-emerald-700 text-white font-semibold px-3 py-1 rounded-lg"
+                          >
+                            Approve &amp; Generate ID/Pass
+                          </button>
+                          <button
+                            onClick={() => rejectApplication(a.id)}
+                            className="bg-rose-100 hover:bg-rose-200 text-rose-800 font-semibold px-2.5 py-1 rounded-lg"
+                          >
+                            Reject
+                          </button>
+                        </>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -260,233 +360,174 @@ export default function AdminPage() {
           </div>
         </section>
 
-        {/* 2. Batch Issuance + Batch Registry */}
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          <form
-            onSubmit={handleCreateBatch}
-            className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-3"
-          >
-            <h2 className="font-bold text-base flex items-center gap-2">
-              <PlusCircle className="w-4 h-4 text-emerald-600" />
-              2. Issue Signed Batch
-            </h2>
-            <select
-              value={newBatch.manufacturer_id}
-              onChange={(e) => setNewBatch({ ...newBatch, manufacturer_id: e.target.value })}
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
-            >
-              {manufacturers.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.name} ({m.audit_status})
-                </option>
-              ))}
-            </select>
-            <input
-              type="text"
-              value={newBatch.product_name}
-              onChange={(e) => setNewBatch({ ...newBatch, product_name: e.target.value })}
-              placeholder="Product Name"
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
-              required
-            />
-            <div className="grid grid-cols-2 gap-2">
-              <input
-                type="number"
-                value={newBatch.locked_mrp}
-                onChange={(e) => setNewBatch({ ...newBatch, locked_mrp: e.target.value })}
-                placeholder="MRP (INR)"
-                className="rounded-lg border border-slate-300 px-3 py-2 text-xs"
-                required
-              />
-              <input
-                type="number"
-                value={newBatch.unit_quantity}
-                onChange={(e) => setNewBatch({ ...newBatch, unit_quantity: e.target.value })}
-                placeholder="Quantity"
-                className="rounded-lg border border-slate-300 px-3 py-2 text-xs"
-                required
-              />
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              <select
-                value={newBatch.verification_mode}
-                onChange={(e) => setNewBatch({ ...newBatch, verification_mode: e.target.value })}
-                className="rounded-lg border border-slate-300 px-3 py-2 text-xs"
-              >
-                <option value="MODE_1">MODE_1 (Concealed)</option>
-                <option value="MODE_2">MODE_2 (Open Pack)</option>
-              </select>
-              <input
-                type="date"
-                value={newBatch.expiry_date}
-                onChange={(e) => setNewBatch({ ...newBatch, expiry_date: e.target.value })}
-                className="rounded-lg border border-slate-300 px-3 py-2 text-xs"
-                required
-              />
-            </div>
-            <button
-              type="submit"
-              className="w-full bg-emerald-600 hover:bg-emerald-700 text-white py-2 rounded-lg text-xs font-semibold"
-            >
-              Mint Ed25519 Signed Units
-            </button>
-          </form>
-
-          <div className="lg:col-span-2 bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-3">
-            <h2 className="font-bold text-base">3. Batches & Emergency Recall</h2>
-            <div className="space-y-2 max-h-80 overflow-y-auto">
-              {batches.map((b) => (
-                <div
-                  key={b.id}
-                  className="border border-slate-200 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2"
-                >
-                  <div>
-                    <div className="font-semibold text-sm flex items-center gap-2">
-                      {b.product_name}
-                      {b.is_recalled && (
-                        <span className="bg-rose-600 text-white text-[10px] px-2 py-0.5 rounded-full">
-                          RECALLED
-                        </span>
+        {/* 2. NABL Lab Reports Submitted for Admin Action */}
+        <section className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-3">
+          <h2 className="font-bold text-base flex items-center gap-2">
+            <FlaskConical className="w-4 h-4 text-sky-600" />
+            2. NABL Lab Test Reports (Review &amp; Enforce Below)
+          </h2>
+          {reports.length === 0 ? (
+            <p className="text-xs text-slate-500 py-3">
+              No lab reports uploaded yet. Reports submitted on the NABL Lab portal appear here.
+            </p>
+          ) : (
+            <div className="divide-y divide-slate-100 text-xs">
+              {reports.map((r) => (
+                <div key={r.id} className="py-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`font-bold px-2 py-0.5 rounded-full text-[10px] ${
+                          r.result === 'PASS'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : r.result === 'FAIL'
+                            ? 'bg-rose-100 text-rose-800'
+                            : 'bg-amber-100 text-amber-800'
+                        }`}
+                      >
+                        {r.result}
+                      </span>
+                      <strong>{r.manufacturer_name}</strong>
+                      {r.product_name && (
+                        <span className="text-slate-500">• Batch: {r.product_name}</span>
                       )}
                     </div>
-                    <div className="text-xs text-slate-500">
-                      {b.verification_mode} • ₹{b.locked_mrp} • Units: {b.total_units} (Claimed:{' '}
-                      {b.claimed_units}, Flagged: {b.flagged_units})
+                    <div className="text-slate-600">
+                      Scope: {r.test_scope} {r.notes ? `— ${r.notes}` : ''}
                     </div>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      onClick={() => exportBatchQr(b.id)}
-                      className="text-xs px-2.5 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-50 flex items-center gap-1"
-                    >
-                      <QrCode className="w-3.5 h-3.5" /> Export QR
-                    </button>
+                  <div className="text-slate-400">
+                    {new Date(r.test_date).toISOString().slice(0, 10)} • by {r.submitted_by}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* 3. Manufacturer Compliance Enforcement & Batch Recalls */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <section className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-3">
+            <h2 className="font-bold text-base flex items-center gap-2">
+              <ShieldAlert className="w-4 h-4 text-rose-600" />
+              3. Manufacturer Compliance Control
+            </h2>
+            <div className="divide-y divide-slate-100 text-xs">
+              {manufacturers.map((m) => (
+                <div key={m.id} className="py-3 flex items-center justify-between gap-2">
+                  <div>
+                    <div className="font-bold text-sm">{m.name}</div>
+                    <div className="text-slate-500">
+                      Audit:{' '}
+                      <strong
+                        className={
+                          m.audit_status === 'COMPLIANT' ? 'text-emerald-700' : 'text-rose-700'
+                        }
+                      >
+                        {m.audit_status}
+                      </strong>{' '}
+                      • NABL: <strong>{m.nabl_status}</strong> • Key:{' '}
+                      <code>{m.active_kid || 'None'}</code>
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => toggleCompliance(m)}
+                    className={`px-3 py-1.5 rounded-lg font-semibold text-white flex items-center gap-1 ${
+                      m.audit_status === 'COMPLIANT'
+                        ? 'bg-rose-600 hover:bg-rose-700'
+                        : 'bg-emerald-600 hover:bg-emerald-700'
+                    }`}
+                  >
+                    {m.audit_status === 'COMPLIANT' ? (
+                      <>
+                        <XCircle className="w-3.5 h-3.5" /> Suspend
+                      </>
+                    ) : (
+                      <>
+                        <CheckCircle2 className="w-3.5 h-3.5" /> Approve
+                      </>
+                    )}
+                  </button>
+                </div>
+              ))}
+            </div>
+          </section>
+
+          <section className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-3">
+            <h2 className="font-bold text-base flex items-center gap-2">
+              <AlertOctagon className="w-4 h-4 text-rose-600" />
+              4. Emergency Batch Recall
+            </h2>
+            <div className="space-y-2.5 max-h-80 overflow-y-auto text-xs">
+              {batches.map((b) => (
+                <div key={b.id} className="border border-slate-200 rounded-xl p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="font-bold">{b.product_name}</div>
+                      <div className="text-slate-500">
+                        {b.manufacturer_name} • CoA: {b.coa_status} • Units: {b.total_units}
+                      </div>
+                    </div>
                     <button
                       onClick={() => toggleRecall(b)}
-                      className={`text-xs px-2.5 py-1.5 rounded-lg font-semibold flex items-center gap-1 ${
+                      className={`px-3 py-1.5 rounded-lg font-semibold ${
                         b.is_recalled
                           ? 'bg-slate-200 text-slate-800'
                           : 'bg-rose-600 hover:bg-rose-700 text-white'
                       }`}
                     >
-                      <AlertOctagon className="w-3.5 h-3.5" />
-                      {b.is_recalled ? 'Restore' : 'Recall Batch'}
+                      {b.is_recalled ? 'Lift Recall' : 'Recall Batch'}
                     </button>
                   </div>
+                  <input
+                    type="text"
+                    placeholder="Recall reason..."
+                    value={recallReasons[b.id] ?? b.recall_reason ?? ''}
+                    onChange={(e) =>
+                      setRecallReasons({ ...recallReasons, [b.id]: e.target.value })
+                    }
+                    className="w-full border border-slate-300 rounded-lg px-2.5 py-1 text-xs"
+                  />
                 </div>
               ))}
             </div>
-          </div>
+          </section>
         </div>
 
-        {/* Exported QR Preview */}
-        {exportedBatch && (
-          <section className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-3">
-            <div className="flex items-center justify-between">
-              <h2 className="font-bold text-sm">
-                Exported Pre-Signed QR Units: {exportedBatch.product_name}
-              </h2>
-              <button
-                onClick={() => setExportedBatch(null)}
-                className="text-xs text-slate-500 hover:text-slate-900"
-              >
-                Close
-              </button>
-            </div>
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-3">
-              {exportedBatch.units.map((u) => (
-                <Link
-                  key={u.unit_id}
-                  to={`/v/${encodeURIComponent(u.token)}`}
-                  className="border border-slate-200 rounded-xl p-2 text-center hover:border-emerald-500 transition"
-                >
-                  {u.qr_data_url && (
-                    <img src={u.qr_data_url} alt={u.unit_id} className="w-full rounded" />
-                  )}
-                  <div className="text-[10px] font-mono text-slate-500 mt-1">
-                    {u.unit_id.slice(0, 8)}... ({u.status})
-                  </div>
-                </Link>
-              ))}
-            </div>
-          </section>
-        )}
-
-        {/* 4. Demo Units & Clone Simulator */}
+        {/* 5. Live Scan & Clone Interception Feed */}
         <section className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-3">
-          <h2 className="font-bold text-base">4. Non-Prod Demo Units & Mode 2 Clone Simulator</h2>
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs text-left">
-              <thead className="uppercase text-slate-500 border-b border-slate-200">
-                <tr>
-                  <th className="py-2">Unit ID</th>
-                  <th className="py-2">Product</th>
-                  <th className="py-2">Mode</th>
-                  <th className="py-2">Status</th>
-                  <th className="py-2">Devices</th>
-                  <th className="py-2 text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {demoUnits.slice(0, 8).map((u) => (
-                  <tr key={u.unit_id}>
-                    <td className="py-2 font-mono">{u.unit_id.slice(0, 12)}...</td>
-                    <td className="py-2 font-medium">{u.product_name}</td>
-                    <td className="py-2 font-mono">{u.verification_mode}</td>
-                    <td className="py-2 font-semibold">{u.status}</td>
-                    <td className="py-2">{u.distinct_device_count}</td>
-                    <td className="py-2 text-right space-x-2">
-                      <Link
-                        to={`/v/${encodeURIComponent(u.token)}`}
-                        className="inline-flex items-center gap-1 text-emerald-700 font-semibold hover:underline"
-                      >
-                        Scan <ExternalLink className="w-3 h-3" />
-                      </Link>
-                      <button
-                        onClick={() => simulateClone(u.unit_id)}
-                        className="px-2 py-1 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 font-semibold"
-                      >
-                        Simulate 10x Clone
-                      </button>
-                      <button
-                        onClick={() => resetUnit(u.unit_id)}
-                        className="px-2 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 inline-flex items-center gap-1"
-                      >
-                        <RotateCcw className="w-3 h-3" /> Reset
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+          <h2 className="font-bold text-base flex items-center gap-2">
+            <Activity className="w-4 h-4 text-slate-700" />
+            5. Live Scan &amp; Clone Interception Audit Feed
+          </h2>
+          <div className="max-h-64 overflow-y-auto divide-y divide-slate-100 text-xs">
+            {logs.length === 0 ? (
+              <p className="text-slate-400 py-4">No scan events recorded yet.</p>
+            ) : (
+              logs.map((l) => (
+                <div key={l.log_id} className="py-2 flex flex-wrap justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`font-bold px-2 py-0.5 rounded-full text-[10px] ${
+                        l.verdict === 'FLAGGED_CLONE' || l.verdict === 'RECALLED'
+                          ? 'bg-rose-100 text-rose-800'
+                          : 'bg-emerald-100 text-emerald-800'
+                      }`}
+                    >
+                      {l.verdict}
+                    </span>
+                    <span className="font-medium">{l.product_name}</span>
+                    <span className="font-mono text-slate-500">({l.verification_mode})</span>
+                    <span className="font-mono text-slate-400">IP: {l.ip_subnet}</span>
+                  </div>
+                  <span className="text-slate-400">
+                    {new Date(l.scanned_at).toLocaleString()}
+                  </span>
+                </div>
+              ))
+            )}
           </div>
         </section>
-
-        {/* 5. Chronological Audit Log Feed */}
-        {role === 'admin' && (
-          <section className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-3">
-            <h2 className="font-bold text-base flex items-center gap-2">
-              <Activity className="w-4 h-4 text-slate-600" />
-              5. Live Chronological Audit Log Feed
-            </h2>
-            <div className="max-h-64 overflow-y-auto text-xs font-mono divide-y divide-slate-100">
-              {logs.length === 0 ? (
-                <p className="text-slate-400 py-4">No scan logs recorded yet.</p>
-              ) : (
-                logs.map((l) => (
-                  <div key={l.log_id} className="py-2 flex flex-wrap justify-between gap-2">
-                    <span>
-                      #{l.log_id} • {l.verdict} • unit:{l.unit_id.slice(0, 8)}... • ip:{l.ip_subnet}
-                    </span>
-                    <span className="text-slate-400">
-                      {new Date(l.scanned_at).toLocaleString()}
-                    </span>
-                  </div>
-                ))
-              )}
-            </div>
-          </section>
-        )}
       </main>
     </div>
   );

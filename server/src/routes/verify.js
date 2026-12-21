@@ -20,10 +20,10 @@ const MODE2_CLONE_THRESHOLD = Number(process.env.MODE2_CLONE_THRESHOLD || 10);
 
 async function getBatchLicenses(manufacturerId) {
   const { rows } = await pool.query(
-    `SELECT license_type, license_number FROM manufacturer_licenses WHERE manufacturer_id = $1`,
+    `SELECT license_type, license_number FROM manufacturer_licenses WHERE manufacturer_id = $1 ORDER BY license_type ASC`,
     [manufacturerId]
   );
-  const map = {};
+  const map = { list: rows };
   for (const r of rows) {
     map[r.license_type.toLowerCase()] = r.license_number;
   }
@@ -53,9 +53,11 @@ router.get('/verify/:token', async (req, res) => {
 
   try {
     const { rows } = await pool.query(
-      `SELECT q.unit_id, q.status, q.kid,
+      `SELECT q.unit_id, q.status, q.kid, q.unit_mode, q.unit_label,
               b.id AS batch_id, b.manufacturer_id, b.product_name, b.locked_mrp,
-              b.mfg_date, b.expiry_date, b.verification_mode, b.reference_image_url,
+              b.mfg_date, b.expiry_date,
+              COALESCE(NULLIF(q.unit_mode, ''), b.verification_mode) AS verification_mode,
+              b.reference_image_url,
               b.coa_status, b.coa_url, b.last_lab_test_date, b.last_lab_test_scope,
               b.dispatched_at, b.is_recalled, b.recall_reason,
               m.name AS manufacturer_name
@@ -90,6 +92,9 @@ router.get('/verify/:token', async (req, res) => {
       reference_image_url: row.reference_image_url,
       fssai_license: licenses.fssai || null,
       bis_license: licenses.bis || null,
+      cdsco_license: licenses.cdsco || null,
+      agmark_license: licenses.agmark || null,
+      licenses: licenses.list,
       last_lab_test: row.last_lab_test_date
         ? `${new Date(row.last_lab_test_date).toISOString().slice(0, 10)} (${row.last_lab_test_scope || 'Facility Assay Pass'})`
         : 'Pending Facility Assay',
@@ -150,9 +155,10 @@ router.post('/verify/claim', async (req, res) => {
     const { rows: metaRows } = await pool.query(
       `SELECT q.unit_id, q.status, q.first_device_hash, q.first_claimed_at, q.distinct_device_count,
               b.id AS batch_id, b.manufacturer_id, b.product_name, b.locked_mrp, b.mfg_date, b.expiry_date,
-              b.verification_mode, b.reference_image_url, b.coa_status, b.coa_url,
+              COALESCE(NULLIF(q.unit_mode, ''), b.verification_mode) AS verification_mode,
+              b.reference_image_url, b.coa_status, b.coa_url,
               b.last_lab_test_date, b.last_lab_test_scope, b.dispatched_at, b.is_recalled, b.recall_reason,
-              m.name AS manufacturer_name
+              m.name AS manufacturer_name, m.audit_status, m.nabl_status
        FROM qr_units q
        JOIN batches b ON b.id = q.batch_id
        JOIN manufacturers m ON m.id = b.manufacturer_id
@@ -176,12 +182,16 @@ router.post('/verify/claim', async (req, res) => {
       verification_mode: meta.verification_mode,
       product_name: meta.product_name,
       manufacturer_name: meta.manufacturer_name,
+      manufacturer_audit_status: meta.audit_status,
       locked_mrp: Number(meta.locked_mrp),
       mfg_date: meta.mfg_date,
       expiry_date: meta.expiry_date,
       reference_image_url: meta.reference_image_url,
       fssai_license: licenses.fssai || null,
       bis_license: licenses.bis || null,
+      cdsco_license: licenses.cdsco || null,
+      agmark_license: licenses.agmark || null,
+      licenses: licenses.list,
       last_lab_test: meta.last_lab_test_date
         ? `${new Date(meta.last_lab_test_date).toISOString().slice(0, 10)} (${meta.last_lab_test_scope || 'Facility Assay Pass'})`
         : 'Pending Facility Assay',
@@ -224,10 +234,13 @@ router.post('/verify/claim', async (req, res) => {
           verdict: 'GENUINE_FIRST_SCAN',
         });
 
+        const isSuspended = meta.audit_status === 'SUSPENDED';
         return res.status(200).json({
-          verdict: 'GENUINE_FIRST_SCAN',
-          badge: 'GREEN',
-          message: 'Code Verified — Confirm packaging matches photo.',
+          verdict: isSuspended ? 'MANUFACTURER_SUSPENDED_CAUTION' : 'GENUINE_FIRST_SCAN',
+          badge: isSuspended ? 'AMBER' : 'GREEN',
+          message: isSuspended
+            ? 'Code Verified, but Manufacturer License is Currently Suspended — Inspect packaging & seal carefully.'
+            : 'Code Verified — Confirm packaging matches photo.',
           first_claimed_at: claimedRows[0].first_claimed_at,
           claim_receipt_token: receipt,
           ...baseProduct,
@@ -380,11 +393,19 @@ router.post('/verify/claim', async (req, res) => {
       });
     }
 
-    enqueueScanLog({ unitId, deviceHash, ipSubnet, verdict: 'GENUINE_OPEN_PACK' });
+    const isSuspended = meta.audit_status === 'SUSPENDED';
+    enqueueScanLog({
+      unitId,
+      deviceHash,
+      ipSubnet,
+      verdict: isSuspended ? 'MANUFACTURER_SUSPENDED_CAUTION' : 'GENUINE_OPEN_PACK',
+    });
     return res.status(200).json({
-      verdict: 'GENUINE_OPEN_PACK',
-      badge: 'GREEN',
-      message: `Genuine — Open-pack QR, scanned by ${count} device${count === 1 ? '' : 's'}.`,
+      verdict: isSuspended ? 'MANUFACTURER_SUSPENDED_CAUTION' : 'GENUINE_OPEN_PACK',
+      badge: isSuspended ? 'AMBER' : 'GREEN',
+      message: isSuspended
+        ? `Open-pack QR (${count} device${count === 1 ? '' : 's'}), but Manufacturer License is Currently Suspended — Inspect packaging carefully.`
+        : `Genuine — Open-pack QR, scanned by ${count} device${count === 1 ? '' : 's'}.`,
       distinct_device_count: count,
       ...baseProduct,
     });

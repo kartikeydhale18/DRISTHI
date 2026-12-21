@@ -18,6 +18,8 @@ import {
   getStoredClaimReceipt,
   storeClaimReceipt,
 } from '../utils/fingerprint.js';
+import QrScanner from '../components/QrScanner.jsx';
+import PortalNav from '../components/PortalNav.jsx';
 
 const BADGE_STYLES = {
   GREEN: {
@@ -53,22 +55,57 @@ export default function VerifyPage() {
   const [loading, setLoading] = useState(Boolean(token));
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
-  const [demoUnits, setDemoUnits] = useState([]);
   const [manualToken, setManualToken] = useState('');
   const [reportOpen, setReportOpen] = useState(false);
   const [reportSubmitted, setReportSubmitted] = useState(false);
   const [reportNote, setReportNote] = useState('');
+  const [consumerUser, setConsumerUser] = useState(null);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authMode, setAuthMode] = useState('login');
+  const [authUsername, setAuthUsername] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authError, setAuthError] = useState(null);
+
+  useEffect(() => {
+    fetch('/api/auth/me', { credentials: 'include' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.user?.role === 'consumer') setConsumerUser(d.user);
+      })
+      .catch(() => {});
+  }, []);
+
+  async function handleConsumerAuth(e) {
+    e.preventDefault();
+    setAuthError(null);
+    const endpoint =
+      authMode === 'login' ? '/api/auth/login' : '/api/auth/register-consumer';
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ username: authUsername, password: authPassword }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setAuthError(data.message || 'Authentication failed');
+      return;
+    }
+    setConsumerUser(data.user);
+    setAuthModalOpen(false);
+    setAuthUsername('');
+    setAuthPassword('');
+  }
+
+  async function handleConsumerLogout() {
+    await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' });
+    setConsumerUser(null);
+  }
 
   useEffect(() => {
     if (!token) {
       setLoading(false);
       setResult(null);
-      fetch('/api/demo/units')
-        .then((r) => (r.ok ? r.json() : null))
-        .then((data) => {
-          if (data?.units) setDemoUnits(data.units);
-        })
-        .catch(() => {});
       return;
     }
 
@@ -134,18 +171,20 @@ export default function VerifyPage() {
   if (!token) {
     return (
       <div className="min-h-screen bg-slate-50 flex flex-col">
-        <header className="bg-slate-900 text-white px-4 py-3 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <ShieldCheck className="w-6 h-6 text-emerald-400" />
-            <span className="font-bold tracking-wide text-lg">DRISTHI</span>
-          </div>
-          <Link
-            to="/admin"
-            className="text-xs font-medium bg-slate-800 hover:bg-slate-700 px-3 py-1.5 rounded-lg border border-slate-700"
-          >
-            Admin & Demo Console
-          </Link>
-        </header>
+        <PortalNav
+          user={consumerUser}
+          onLogout={handleConsumerLogout}
+          rightSlot={
+            !consumerUser && (
+              <button
+                onClick={() => setAuthModalOpen(true)}
+                className="text-xs font-medium bg-slate-800 hover:bg-slate-700 px-3 py-1.5 rounded-lg border border-slate-700 text-slate-200"
+              >
+                Consumer Sign In (Optional)
+              </button>
+            )
+          }
+        />
 
         <main className="max-w-lg w-full mx-auto px-4 py-8 flex-1 space-y-6">
           <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 space-y-4">
@@ -154,75 +193,126 @@ export default function VerifyPage() {
               <span>Zero-Login Cryptographic Product Verification</span>
             </div>
             <h1 className="text-xl font-bold text-slate-900">
-              Scan or Paste a Signed DRISTHI Token
+              Scan a Product QR Code
             </h1>
             <p className="text-sm text-slate-600">
-              Every QR code carries an Ed25519 asymmetric signature (<code className="bg-slate-100 px-1 rounded">alg: EdDSA</code>) bound to a compliance-gated manufacturer batch.
+              Point your camera at the DRISTHI QR code on the product packaging, or upload a QR image to verify its Ed25519 signature.
             </p>
+
+            <QrScanner onScan={(scannedToken) => navigate(`/v/${encodeURIComponent(scannedToken)}`)} />
+
+            <div className="pt-2 border-t border-slate-100">
+              <p className="text-xs text-slate-500 mb-2">Or paste a signed JWS token manually:</p>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (manualToken.trim()) {
+                    navigate(`/v/${encodeURIComponent(manualToken.trim())}`);
+                  }
+                }}
+                className="flex gap-2"
+              >
+                <input
+                  type="text"
+                  value={manualToken}
+                  onChange={(e) => setManualToken(e.target.value)}
+                  placeholder="Paste eyJhbGci... JWS token"
+                  className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                />
+                <button
+                  type="submit"
+                  className="bg-slate-900 hover:bg-slate-800 text-white px-4 py-2 rounded-xl text-sm font-semibold flex items-center gap-1"
+                >
+                  Verify <ArrowRight className="w-4 h-4" />
+                </button>
+              </form>
+            </div>
+          </div>
+
+          {/* 2-Mode Consumer Guide */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-1.5">
+              <div className="text-xs font-bold text-emerald-700 uppercase">
+                Mode 1 • Concealed QR
+              </div>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Printed <strong>inside</strong> the cap or carton flap. First buyer scan claims it (<strong>Green</strong>). Re-scanning on your same device shows <strong>Neutral</strong>; a second device triggers a <strong>Clone Alert (Red)</strong>.
+              </p>
+            </div>
+            <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-1.5">
+              <div className="text-xs font-bold text-sky-700 uppercase">
+                Mode 2 • Open-Pack QR
+              </div>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Printed on <strong>outer</strong> sachets &amp; pouches. Safe for multiple scans across buyers: <strong>Green</strong> (1–3 devices), <strong>Amber</strong> (4–9 devices), <strong>Red</strong> clone alert at 10+ devices.
+              </p>
+            </div>
+          </div>
+        </main>
+
+        {authModalOpen && (
+          <div className="fixed inset-0 bg-slate-900/50 flex items-center justify-center p-4 z-50">
             <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (manualToken.trim()) {
-                  navigate(`/v/${encodeURIComponent(manualToken.trim())}`);
-                }
-              }}
-              className="flex gap-2"
+              onSubmit={handleConsumerAuth}
+              className="bg-white rounded-2xl max-w-sm w-full p-5 space-y-3 shadow-xl"
             >
+              <div className="flex items-center justify-between">
+                <h3 className="font-bold text-slate-900 text-sm">
+                  {authMode === 'login' ? 'Consumer Sign In' : 'Create Consumer Account'}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setAuthModalOpen(false)}
+                  className="text-slate-400 hover:text-slate-700"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <p className="text-xs text-slate-500">
+                Signing in is optional — you can always scan &amp; verify products without an account.
+              </p>
+              {authError && (
+                <div className="bg-rose-50 border border-rose-300 text-rose-900 text-xs rounded-lg p-2.5">
+                  {authError}
+                </div>
+              )}
               <input
                 type="text"
-                value={manualToken}
-                onChange={(e) => setManualToken(e.target.value)}
-                placeholder="Paste eyJhbGci... JWS token"
-                className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                required
+                value={authUsername}
+                onChange={(e) => setAuthUsername(e.target.value)}
+                placeholder="Username"
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+              />
+              <input
+                type="password"
+                required
+                value={authPassword}
+                onChange={(e) => setAuthPassword(e.target.value)}
+                placeholder="Password (min 6 chars)"
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
               />
               <button
                 type="submit"
-                className="bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 rounded-xl text-sm font-semibold flex items-center gap-1"
+                className="w-full bg-emerald-600 hover:bg-emerald-700 text-white py-2 rounded-xl text-sm font-semibold"
               >
-                Verify <ArrowRight className="w-4 h-4" />
+                {authMode === 'login' ? 'Sign In' : 'Register'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode(authMode === 'login' ? 'register' : 'login');
+                  setAuthError(null);
+                }}
+                className="w-full text-xs text-slate-600 hover:underline"
+              >
+                {authMode === 'login'
+                  ? 'Need an account? Register (Optional)'
+                  : 'Already have an account? Sign In'}
               </button>
             </form>
           </div>
-
-          {demoUnits.length > 0 && (
-            <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 space-y-3">
-              <div className="flex items-center justify-between">
-                <h2 className="font-semibold text-slate-900 flex items-center gap-2">
-                  <QrCode className="w-4 h-4 text-slate-600" />
-                  Quick Demo Units
-                </h2>
-                <span className="text-xs text-slate-500">Click to simulate scan</span>
-              </div>
-              <div className="divide-y divide-slate-100">
-                {demoUnits.slice(0, 6).map((u) => (
-                  <button
-                    key={u.unit_id}
-                    onClick={() => navigate(`/v/${encodeURIComponent(u.token)}`)}
-                    className="w-full text-left py-3 flex items-center justify-between hover:bg-slate-50 px-2 rounded-lg transition"
-                  >
-                    <div>
-                      <div className="text-sm font-medium text-slate-900">{u.product_name}</div>
-                      <div className="text-xs text-slate-500 font-mono">
-                        {u.verification_mode} • {u.unit_id.slice(0, 8)}...
-                      </div>
-                    </div>
-                    <span
-                      className={`text-xs font-semibold px-2.5 py-1 rounded-full ${
-                        u.status === 'ACTIVE'
-                          ? 'bg-emerald-100 text-emerald-800'
-                          : u.status === 'CLAIMED'
-                          ? 'bg-sky-100 text-sky-800'
-                          : 'bg-rose-100 text-rose-800'
-                      }`}
-                    >
-                      {u.status}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-        </main>
+        )}
       </div>
     );
   }
@@ -238,9 +328,13 @@ export default function VerifyPage() {
           <ShieldCheck className="w-5 h-5 text-emerald-400" />
           <span className="font-bold tracking-wide">DRISTHI</span>
         </Link>
-        <span className="text-[11px] text-slate-300 bg-slate-800 px-2.5 py-1 rounded-full">
-          Ed25519 Verified
-        </span>
+        <Link
+          to="/"
+          className="text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white px-3 py-1.5 rounded-lg flex items-center gap-1.5"
+        >
+          <QrCode className="w-3.5 h-3.5" />
+          Scan Another
+        </Link>
       </header>
 
       <main className="max-w-md w-full mx-auto px-4 py-5 flex-1 space-y-4">
@@ -268,8 +362,16 @@ export default function VerifyPage() {
                   {style.label}
                 </span>
                 {result.verification_mode && (
-                  <span className="text-[11px] font-mono opacity-75">
-                    {result.verification_mode}
+                  <span className="text-[11px] font-semibold opacity-80">
+                    {result.verification_mode === 'MODE_1'
+                      ? 'Mode 1: Concealed Single-Claim'
+                      : `Mode 2: Open-Pack Multi-Scan${
+                          result.distinct_device_count
+                            ? ` (${result.distinct_device_count} device${
+                                result.distinct_device_count === 1 ? '' : 's'
+                              })`
+                            : ''
+                        }`}
                   </span>
                 )}
               </div>
@@ -329,15 +431,28 @@ export default function VerifyPage() {
                 {/* Regulatory Licenses & Lab CoA */}
                 <div className="bg-slate-50 border-t border-slate-200 px-4 py-3 space-y-2 text-xs">
                   <div className="flex flex-wrap gap-2">
-                    {result.fssai_license && (
-                      <span className="bg-white border border-slate-200 px-2.5 py-1 rounded-md font-medium text-slate-700">
-                        FSSAI: <span className="font-mono">{result.fssai_license}</span>
-                      </span>
-                    )}
-                    {result.bis_license && (
-                      <span className="bg-white border border-slate-200 px-2.5 py-1 rounded-md font-medium text-slate-700">
-                        BIS: <span className="font-mono">{result.bis_license}</span>
-                      </span>
+                    {Array.isArray(result.licenses) && result.licenses.length > 0 ? (
+                      result.licenses.map((lic, idx) => (
+                        <span
+                          key={idx}
+                          className="bg-white border border-slate-200 px-2.5 py-1 rounded-md font-medium text-slate-700"
+                        >
+                          {lic.license_type}: <span className="font-mono">{lic.license_number}</span>
+                        </span>
+                      ))
+                    ) : (
+                      <>
+                        {result.fssai_license && (
+                          <span className="bg-white border border-slate-200 px-2.5 py-1 rounded-md font-medium text-slate-700">
+                            FSSAI: <span className="font-mono">{result.fssai_license}</span>
+                          </span>
+                        )}
+                        {result.bis_license && (
+                          <span className="bg-white border border-slate-200 px-2.5 py-1 rounded-md font-medium text-slate-700">
+                            BIS: <span className="font-mono">{result.bis_license}</span>
+                          </span>
+                        )}
+                      </>
                     )}
                   </div>
                   <div className="flex items-start justify-between gap-2 pt-1">
@@ -368,16 +483,27 @@ export default function VerifyPage() {
                 setReportSubmitted(false);
                 setReportOpen(true);
               }}
-              className="w-full bg-white hover:bg-slate-100 border border-slate-300 rounded-xl px-4 py-3 text-xs font-semibold text-slate-700 flex items-center justify-center gap-2 transition"
+              className="w-full bg-amber-50 hover:bg-amber-100 active:scale-[0.99] border-2 border-amber-400 hover:border-amber-500 rounded-xl px-4 py-3 text-xs font-bold text-amber-950 flex items-center justify-between gap-2 shadow-sm cursor-pointer transition"
             >
-              <FileWarning className="w-4 h-4 text-amber-600" />
-              Does your packet, MRP, or seal look different? Run Deep Check / Report
+              <span className="flex items-center gap-2 text-left">
+                <FileWarning className="w-4 h-4 text-amber-600 shrink-0" />
+                Does your packet, MRP, or seal look different or anything else? Run Deep Check / Report
+              </span>
+              <ArrowRight className="w-4 h-4 text-amber-700 shrink-0" />
             </button>
 
             {/* DPDP Act 2023 Consent Notice */}
             <p className="text-[11px] text-slate-500 text-center leading-relaxed px-2">
               DPDP Act 2023 Notice: No personal identity or phone number is collected. A salted, irreversible SHA-256 device hash and /24 subnet are used solely for anti-cloning protection (90-day retention).
             </p>
+
+            {/* Bottom OK / Back Button */}
+            <Link
+              to="/"
+              className="w-full bg-slate-900 hover:bg-slate-800 text-white rounded-xl py-3 px-4 text-sm font-semibold flex items-center justify-center gap-2 shadow-sm transition"
+            >
+              OK — Back to Scanner
+            </Link>
           </>
         )}
       </main>

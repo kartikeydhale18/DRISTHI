@@ -29,7 +29,7 @@ export async function flushScanLogs(pool) {
 
     await pool.query(
       `INSERT INTO scan_logs (unit_id, device_hash, ip_subnet, verdict, scanned_at)
-       SELECT * FROM UNNEST($1::uuid[], $2::char(64)[], $3::varchar[], $4::varchar[], $5::timestamp[])`,
+       SELECT * FROM UNNEST($1::uuid[], $2::char(64)[], $3::varchar[], $4::varchar[], $5::timestamptz[])`,
       [unitIds, deviceHashes, ipSubnets, verdicts, scannedAts]
     );
   } catch (err) {

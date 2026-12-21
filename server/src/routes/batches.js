@@ -3,7 +3,13 @@ import { Router } from 'express';
 import QRCode from 'qrcode';
 import { pool } from '../../db/pool.js';
 import { requireRole } from '../middleware/auth.js';
-import { generateEd25519KeyPair, loadKeyCache, signUnitToken } from '../crypto/ed25519.js';
+import {
+  decryptPrivateKey,
+  encryptPrivateKey,
+  generateEd25519KeyPair,
+  loadKeyCache,
+  signUnitToken,
+} from '../crypto/ed25519.js';
 
 const router = Router();
 
@@ -13,20 +19,27 @@ const router = Router();
  */
 router.get(
   '/batches',
-  requireRole('admin', 'manufacturer', 'lab'),
-  async (_req, res) => {
+  requireRole('admin', 'manufacturer'),
+  async (req, res) => {
     try {
-      const { rows } = await pool.query(`
-        SELECT b.*, m.name AS manufacturer_name, m.audit_status, m.nabl_status,
+      const mfgFilter = req.user?.manufacturer_id ? 'WHERE b.manufacturer_id = $1' : '';
+      const params = req.user?.manufacturer_id ? [req.user.manufacturer_id] : [];
+
+      const { rows } = await pool.query(
+        `SELECT b.*, m.name AS manufacturer_name, m.audit_status, m.nabl_status,
           COUNT(q.unit_id)::int AS total_units,
+          COUNT(q.unit_id) FILTER (WHERE q.status = 'GENERATED')::int AS generated_units,
+          COUNT(q.unit_id) FILTER (WHERE q.status = 'ACTIVE')::int AS active_units,
           COUNT(q.unit_id) FILTER (WHERE q.status = 'CLAIMED')::int AS claimed_units,
           COUNT(q.unit_id) FILTER (WHERE q.status = 'FLAGGED_CLONE')::int AS flagged_units
         FROM batches b
         JOIN manufacturers m ON m.id = b.manufacturer_id
         LEFT JOIN qr_units q ON q.batch_id = b.id
+        ${mfgFilter}
         GROUP BY b.id, m.name, m.audit_status, m.nabl_status
-        ORDER BY b.created_at DESC
-      `);
+        ORDER BY b.created_at DESC`,
+        params
+      );
       res.json({ status: 'success', batches: rows });
     } catch (err) {
       res.status(500).json({ status: 'error', message: err.message });
@@ -39,7 +52,7 @@ router.get(
  * Headers: Idempotency-Key: <uuid>, X-API-Key: <key>
  * Enforces compliance gates & monthly_unit_cap, then bulk-inserts units via UNNEST.
  */
-router.post('/batches', requireRole('manufacturer', 'admin'), async (req, res) => {
+router.post('/batches', requireRole('manufacturer'), async (req, res) => {
   const idempotencyKey = req.headers['idempotency-key'];
   if (!idempotencyKey) {
     return res.status(400).json({
@@ -73,7 +86,8 @@ router.post('/batches', requireRole('manufacturer', 'admin'), async (req, res) =
       last_lab_test_scope = 'Facility Assay: Purity & Contaminant Screen',
     } = req.body || {};
 
-    if (!manufacturer_id || !product_name || !locked_mrp || !mfg_date || !expiry_date) {
+    const effectiveMfgId = req.user?.manufacturer_id || manufacturer_id;
+    if (!effectiveMfgId || !product_name || !locked_mrp || !mfg_date || !expiry_date) {
       return res.status(400).json({
         status: 'error',
         code: 'INVALID_PAYLOAD',
@@ -84,7 +98,7 @@ router.post('/batches', requireRole('manufacturer', 'admin'), async (req, res) =
     // 2. Enforce Compliance Gates
     const { rows: mfgRows } = await pool.query(
       'SELECT * FROM manufacturers WHERE id = $1',
-      [manufacturer_id]
+      [effectiveMfgId]
     );
     if (mfgRows.length === 0) {
       return res.status(404).json({ status: 'error', message: 'Manufacturer not found' });
@@ -117,24 +131,25 @@ router.post('/batches', requireRole('manufacturer', 'admin'), async (req, res) =
       });
     }
 
-    // 3. Get or create ACTIVE signing key for manufacturer
+    // 3. Get or create ACTIVE signing key for manufacturer (encrypted at rest; never exposed to client)
     let { rows: keyRows } = await pool.query(
       `SELECT kid, private_key_pem FROM signing_keys
        WHERE manufacturer_id = $1 AND status = 'ACTIVE' AND valid_to > NOW()
        LIMIT 1`,
-      [manufacturer_id]
+      [effectiveMfgId]
     );
     if (keyRows.length === 0) {
       const kp = generateEd25519KeyPair();
       await pool.query(
         `INSERT INTO signing_keys (kid, manufacturer_id, public_key_pem, private_key_pem, status, valid_to)
          VALUES ($1, $2, $3, $4, 'ACTIVE', NOW() + INTERVAL '365 days')`,
-        [kp.kid, manufacturer_id, kp.publicKeyPem, kp.privateKeyPem]
+        [kp.kid, effectiveMfgId, kp.publicKeyPem, encryptPrivateKey(kp.privateKeyPem)]
       );
       await loadKeyCache(pool);
       keyRows = [{ kid: kp.kid, private_key_pem: kp.privateKeyPem }];
     }
-    const { kid, private_key_pem: privateKeyPem } = keyRows[0];
+    const kid = keyRows[0].kid;
+    const privateKeyPem = decryptPrivateKey(keyRows[0].private_key_pem);
 
     // 4. Create batch
     const initialStatus = auto_activate ? 'ACTIVE' : 'GENERATED';
@@ -146,7 +161,7 @@ router.post('/batches', requireRole('manufacturer', 'admin'), async (req, res) =
        ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'VERIFIED', $8, $9, $10, $11)
        RETURNING id`,
       [
-        manufacturer_id,
+        effectiveMfgId,
         product_name,
         locked_mrp,
         mfg_date,
@@ -161,20 +176,38 @@ router.post('/batches', requireRole('manufacturer', 'admin'), async (req, res) =
     );
     const batchId = batchRows[0].id;
 
-    // 5. Bulk-insert units using UNNEST (chunked at 10,000 to stay well below PG limits)
-    const unitIds = Array.from({ length: qty }, () => crypto.randomUUID());
+    // 5. Bulk-insert units using UNNEST (DUAL_QR mints 2 QRs per unit: 1 MODE_1 Inner + 1 MODE_2 Outer)
+    const unitIds = [];
+    const unitModes = [];
+    const unitLabels = [];
+
+    for (let i = 0; i < qty; i++) {
+      if (verification_mode === 'DUAL_QR') {
+        unitIds.push(crypto.randomUUID(), crypto.randomUUID());
+        unitModes.push('MODE_1', 'MODE_2');
+        unitLabels.push(`UNIT_${i + 1}_INNER`, `UNIT_${i + 1}_OUTER`);
+      } else {
+        unitIds.push(crypto.randomUUID());
+        unitModes.push(verification_mode);
+        unitLabels.push(verification_mode === 'MODE_1' ? `UNIT_${i + 1}_INNER` : `UNIT_${i + 1}_OUTER`);
+      }
+    }
+
     const CHUNK = 10000;
     for (let i = 0; i < unitIds.length; i += CHUNK) {
-      const slice = unitIds.slice(i, i + CHUNK);
+      const idSlice = unitIds.slice(i, i + CHUNK);
+      const modeSlice = unitModes.slice(i, i + CHUNK);
+      const labelSlice = unitLabels.slice(i, i + CHUNK);
       await pool.query(
-        `INSERT INTO qr_units (unit_id, batch_id, kid, status)
-         SELECT u, $1::uuid, $2, $3 FROM UNNEST($4::uuid[]) AS u`,
-        [batchId, kid, initialStatus, slice]
+        `INSERT INTO qr_units (unit_id, batch_id, kid, status, unit_mode, unit_label)
+         SELECT u, $1::uuid, $2, $3, m, l
+         FROM UNNEST($4::uuid[], $5::varchar[], $6::varchar[]) AS t(u, m, l)`,
+        [batchId, kid, initialStatus, idSlice, modeSlice, labelSlice]
       );
     }
 
     const sampleToken = signUnitToken(
-      { uid: unitIds[0], bid: batchId, mode: verification_mode },
+      { uid: unitIds[0], bid: batchId, mode: unitModes[0] },
       kid,
       privateKeyPem
     );
@@ -183,6 +216,7 @@ router.post('/batches', requireRole('manufacturer', 'admin'), async (req, res) =
       status: 'success',
       batch_id: batchId,
       generated_units: qty,
+      generated_qr_codes: unitIds.length,
       initial_unit_status: initialStatus,
       key_id: kid,
       sample_token: sampleToken,
@@ -204,7 +238,7 @@ router.post('/batches', requireRole('manufacturer', 'admin'), async (req, res) =
  * POST /api/batches/:id/dispatch [Role: manufacturer]
  * Transitions GENERATED units to ACTIVE and records dispatched_at.
  */
-router.post('/batches/:id/dispatch', requireRole('manufacturer', 'admin'), async (req, res) => {
+router.post('/batches/:id/dispatch', requireRole('manufacturer'), async (req, res) => {
   const { id } = req.params;
   try {
     const { rows } = await pool.query(
@@ -233,7 +267,7 @@ router.post('/batches/:id/dispatch', requireRole('manufacturer', 'admin'), async
  * GET /api/batches/:id/export [Role: manufacturer]
  * Returns pre-signed JWS tokens (+ optional QR data URL for first N units) for factory printers.
  */
-router.get('/batches/:id/export', requireRole('manufacturer', 'admin'), async (req, res) => {
+router.get('/batches/:id/export', requireRole('manufacturer'), async (req, res) => {
   const { id } = req.params;
   const limit = Math.min(Number(req.query.limit) || 20, 500);
   const includeQr = req.query.qr === 'true';
@@ -249,10 +283,11 @@ router.get('/batches/:id/export', requireRole('manufacturer', 'admin'), async (r
     const batch = batchRows[0];
 
     const { rows: units } = await pool.query(
-      `SELECT q.unit_id, q.kid, q.status, sk.private_key_pem
+      `SELECT q.unit_id, q.kid, q.status, q.unit_mode, q.unit_label, sk.private_key_pem
        FROM qr_units q
        JOIN signing_keys sk ON sk.kid = q.kid
        WHERE q.batch_id = $1
+       ORDER BY q.unit_label ASC, q.unit_id ASC
        LIMIT $2`,
       [id, limit]
     );
@@ -260,19 +295,22 @@ router.get('/batches/:id/export', requireRole('manufacturer', 'admin'), async (r
     const origin = `${req.protocol}://${req.get('host')}`;
     const tokens = await Promise.all(
       units.map(async (u) => {
+        const effectiveMode = u.unit_mode || batch.verification_mode;
         const token = signUnitToken(
-          { uid: u.unit_id, bid: batch.id, mode: batch.verification_mode },
+          { uid: u.unit_id, bid: batch.id, mode: effectiveMode },
           u.kid,
-          u.private_key_pem
+          decryptPrivateKey(u.private_key_pem)
         );
         const verifyUrl = `${origin}/v/${token}`;
         return {
           unit_id: u.unit_id,
           status: u.status,
+          unit_mode: effectiveMode,
+          unit_label: u.unit_label,
           kid: u.kid,
           token,
           verify_url: verifyUrl,
-          qr_data_url: includeQr ? await QRCode.toDataURL(verifyUrl, { width: 220, margin: 1 }) : undefined,
+          qr_data_url: includeQr ? await QRCode.toDataURL(verifyUrl, { width: 420, margin: 4 }) : undefined,
         };
       })
     );

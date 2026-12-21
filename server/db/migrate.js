@@ -3,7 +3,11 @@ import path from 'path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'url';
 import { pool } from './pool.js';
-import { generateEd25519KeyPair } from '../src/crypto/ed25519.js';
+import {
+  encryptPrivateKey,
+  generateEd25519KeyPair,
+  hashPassword,
+} from '../src/crypto/ed25519.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -11,6 +15,34 @@ export async function runMigrationsAndSeed() {
   const schemaSql = fs.readFileSync(path.join(__dirname, 'schema.sql'), 'utf8');
   await pool.query(schemaSql);
   console.log('[DB] Schema applied.');
+
+  const { rows: userExisting } = await pool.query('SELECT COUNT(*)::int AS cnt FROM users');
+  if (userExisting[0].cnt === 0) {
+    await pool.query(
+      `INSERT INTO users (username, password_hash, role, manufacturer_id)
+       VALUES
+         ('admin', $1, 'admin', NULL),
+         ('lab', $2, 'lab', NULL),
+         ('sahyadri', $3, 'manufacturer', $4)`,
+      [
+        hashPassword('admin123'),
+        hashPassword('lab123'),
+        hashPassword('mfg123'),
+        '9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d',
+      ]
+    );
+    console.log('[DB] Seeded default users (admin/admin123, lab/lab123, sahyadri/mfg123).');
+  }
+
+  const { rows: appExisting } = await pool.query(
+    'SELECT COUNT(*)::int AS cnt FROM manufacturer_applications'
+  );
+  if (appExisting[0].cnt === 0) {
+    await pool.query(
+      `INSERT INTO manufacturer_applications (company_name, license_type, license_number, requested_cap, contact_email)
+       VALUES ('Bharat Herbals Pvt. Ltd.', 'FSSAI', '10021022005544', 50000, 'qa@bharatherbals.in')`
+    );
+  }
 
   const { rows: existing } = await pool.query('SELECT COUNT(*)::int AS cnt FROM manufacturers');
   if (existing[0].cnt > 0) {
@@ -40,12 +72,17 @@ export async function runMigrationsAndSeed() {
     [compliantMfgId, suspendedMfgId]
   );
 
-  // 3. Seed Ed25519 signing key for compliant manufacturer
+  // 3. Seed Ed25519 signing key for compliant manufacturer (encrypted at rest)
   const keyPair = generateEd25519KeyPair();
   await pool.query(
     `INSERT INTO signing_keys (kid, manufacturer_id, public_key_pem, private_key_pem, status, valid_to)
      VALUES ($1, $2, $3, $4, 'ACTIVE', NOW() + INTERVAL '365 days')`,
-    [keyPair.kid, compliantMfgId, keyPair.publicKeyPem, keyPair.privateKeyPem]
+    [
+      keyPair.kid,
+      compliantMfgId,
+      keyPair.publicKeyPem,
+      encryptPrivateKey(keyPair.privateKeyPem),
+    ]
   );
 
   // 4. Seed 2 demo batches (1 Mode 1, 1 Mode 2) with 5 units each

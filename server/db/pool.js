@@ -11,7 +11,7 @@ const { Pool } = pg;
 export const pool = new Pool({
   connectionString:
     process.env.DATABASE_URL ||
-    'postgresql://dristhi:dristhi_dev_password@localhost:5432/dristhi',
+    'postgresql://dristhi:dristhi_dev_password@127.0.0.1:5432/dristhi',
   max: Number(process.env.PG_POOL_MAX || 50),
   idleTimeoutMillis: 30000,
   connectionTimeoutMillis: 5000,

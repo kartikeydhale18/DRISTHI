@@ -15,6 +15,99 @@ export function base64UrlDecode(str) {
   return Buffer.from(str, 'base64url');
 }
 
+// --- Password Hashing (scrypt + timingSafeEqual) ---
+export function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+export function verifyPassword(password, storedHash) {
+  if (!password || !storedHash || !storedHash.includes(':')) return false;
+  const [salt, keyHex] = storedHash.split(':');
+  const keyBuf = Buffer.from(keyHex, 'hex');
+  const derivedBuf = crypto.scryptSync(password, salt, 64);
+  return keyBuf.length === derivedBuf.length && crypto.timingSafeEqual(keyBuf, derivedBuf);
+}
+
+// --- AES-256-GCM Private Key Encryption at Rest ---
+function getKeyEncryptionKey() {
+  const raw =
+    process.env.KEY_ENCRYPTION_SECRET || 'dristhi_dev_kms_key_encryption_secret_32b';
+  return crypto.createHash('sha256').update(raw).digest();
+}
+
+export function encryptPrivateKey(pem) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', getKeyEncryptionKey(), iv);
+  const encrypted = Buffer.concat([cipher.update(pem, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `enc:v1:${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+}
+
+export function decryptPrivateKey(stored) {
+  if (!stored) return null;
+  if (!stored.startsWith('enc:v1:')) {
+    // Legacy plaintext PEM fallback
+    return stored;
+  }
+  const [, , ivHex, tagHex, dataHex] = stored.split(':');
+  const decipher = crypto.createDecipheriv(
+    'aes-256-gcm',
+    getKeyEncryptionKey(),
+    Buffer.from(ivHex, 'hex')
+  );
+  decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+  const decrypted = Buffer.concat([
+    decipher.update(Buffer.from(dataHex, 'hex')),
+    decipher.final(),
+  ]);
+  return decrypted.toString('utf8');
+}
+
+// --- Session Token (HMAC-SHA256) ---
+const SESSION_SECRET =
+  process.env.CLAIM_RECEIPT_SECRET || 'dristhi_dev_receipt_secret_change_me_32bytes';
+
+export function createSessionToken(user, ttlSeconds = 86400) {
+  const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
+  const payloadB64 = base64UrlEncode(
+    JSON.stringify({
+      id: user.id,
+      username: user.username,
+      role: user.role,
+      manufacturer_id: user.manufacturer_id || null,
+      exp,
+    })
+  );
+  const sig = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(payloadB64)
+    .digest('base64url');
+  return `${payloadB64}.${sig}`;
+}
+
+export function verifySessionToken(token) {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(payloadB64)
+    .digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expectedSig);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const parsed = JSON.parse(base64UrlDecode(payloadB64).toString('utf8'));
+    if (!parsed.exp || Math.floor(Date.now() / 1000) > parsed.exp) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Generate an Ed25519 keypair and a 4-byte hex kid (8 hex chars).
  */
@@ -60,7 +153,6 @@ export function signUnitToken(payload, kid, privateKeyPem) {
 
 /**
  * Verify a compact JWS token purely in memory (< 0.2 ms).
- * Returns { valid: true, header, payload } or { valid: false, reason }.
  */
 export function verifyUnitToken(token) {
   if (!token || typeof token !== 'string') {
@@ -119,9 +211,6 @@ const RECEIPT_SECRET =
 const DEVICE_SALT =
   process.env.DEVICE_HASH_SALT || 'dristhi_dpdp_device_salt_2026';
 
-/**
- * Create a short-lived (30s) HMAC-SHA256 claim nonce bound to unit_id.
- */
 export function createClaimNonce(unitId, ttlSeconds = 30) {
   const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
   const data = `${unitId}.${exp}`;
@@ -151,9 +240,6 @@ export function verifyClaimNonce(nonce, expectedUnitId) {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-/**
- * Create a signed first-party Claim Receipt for a unit + device_hash.
- */
 export function createClaimReceipt(unitId, deviceHash) {
   const payloadB64 = base64UrlEncode(
     JSON.stringify({ uid: unitId, dh: deviceHash, iat: Date.now() })
@@ -186,9 +272,6 @@ export function verifyClaimReceipt(receipt, expectedUnitId) {
   }
 }
 
-/**
- * DPDP Act 2023 compliant salted SHA-256 device fingerprint hash (64 hex chars).
- */
 export function hashDeviceFingerprint(rawFingerprint) {
   const val = rawFingerprint || 'anonymous-client';
   return crypto
@@ -197,9 +280,6 @@ export function hashDeviceFingerprint(rawFingerprint) {
     .digest('hex');
 }
 
-/**
- * Anonymize IP to /24 subnet for IPv4 or /48 for IPv6.
- */
 export function anonymizeIpSubnet(ip) {
   if (!ip) return '0.0.0.0/24';
   const clean = ip.replace(/^::ffff:/, '');

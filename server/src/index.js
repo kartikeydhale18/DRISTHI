@@ -12,7 +12,9 @@ import { loadKeyCache, keyCache } from './crypto/ed25519.js';
 import { startLogFlusher } from './services/logBuffer.js';
 
 import adminRoutes from './routes/admin.js';
+import authRoutes from './routes/auth.js';
 import batchRoutes from './routes/batches.js';
+import labRoutes from './routes/lab.js';
 import verifyRoutes from './routes/verify.js';
 import demoRoutes from './routes/demo.js';
 
@@ -40,6 +42,9 @@ app.get('/api/health', async (_req, res) => {
   }
 });
 
+app.use('/api/auth', authRoutes);
+app.use('/api', authRoutes);
+app.use('/api/lab', labRoutes);
 app.use('/api', adminRoutes);
 app.use('/api', batchRoutes);
 app.use('/api', verifyRoutes);
